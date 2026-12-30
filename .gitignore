@@ -1,0 +1,24 @@
+# Local runtime & personal data
+config.json
+config.json.tmp
+bubble.log
+bubble.log.*
+items/
+_backup_*/
+_preview_*.png
+
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Build outputs
+build/
+dist/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
