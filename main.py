@@ -16,6 +16,7 @@ import threading
 import webbrowser
 import urllib.request
 import urllib.error
+import urllib.parse
 from ctypes import wintypes
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
@@ -63,9 +64,10 @@ for _k in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_PATH"):
     os.environ.pop(_k, None)
 
 FONT_FAMILY = "Microsoft YaHei UI"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_REPO = "Tylan-0110/BubbleDock"
 UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+UPDATE_LATEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
 _WINDOWS = []
@@ -379,31 +381,61 @@ def is_newer_version(remote_tag, local_ver=APP_VERSION):
     return rv > lv
 
 
-def fetch_latest_release(timeout=8.0):
-    """向 GitHub Releases 查询最新版本（只读，不上传任何用户数据）。"""
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_latest_release(timeout=15.0):
+    """查询 GitHub Releases 最新版本（只读，不上传任何用户数据）。
+
+    优先用网页 302 跳转（releases/latest -> releases/tag/vX.Y.Z）：
+    不走 api.github.com，不会因为共享代理 IP 触发每小时 60 次的 403 限流。
+    """
     req = urllib.request.Request(
-        UPDATE_API_URL,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"BubbleDock/{APP_VERSION}",
-        },
+        UPDATE_LATEST_URL,
+        headers={"User-Agent": f"BubbleDock/{APP_VERSION}"},
+        method="HEAD",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    tag = str(data.get("tag_name") or "").strip()
-    html_url = str(data.get("html_url") or RELEASES_PAGE_URL).strip()
-    body = str(data.get("body") or "").strip()
-    dl_url = ""
-    for asset in data.get("assets") or []:
-        name = str(asset.get("name") or "").lower()
-        if name.endswith(".exe"):
-            dl_url = str(asset.get("browser_download_url") or "")
-            break
+    opener = urllib.request.build_opener(_NoRedirect)
+    location = ""
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            location = resp.geturl() or ""
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            location = e.headers.get("Location") or ""
+        elif e.code == 404:
+            return None
+        else:
+            raise
+
+    m = re.search(r"/releases/tag/([^/?#]+)", location)
+    if not m:
+        return None
+    tag = urllib.parse.unquote(m.group(1)).strip()
+    release_url = f"https://github.com/{GITHUB_REPO}/releases/tag/{m.group(1)}"
+    notes = ""
+    # 若确实有更新，再尝试顺手拉取更新说明；即使 403/失败也不影响提示更新
+    if is_newer_version(tag):
+        try:
+            api_req = urllib.request.Request(
+                UPDATE_API_URL,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"BubbleDock/{APP_VERSION}",
+                },
+            )
+            with urllib.request.urlopen(api_req, timeout=6.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            notes = str(data.get("body") or "").strip()
+        except Exception:
+            pass
     return {
         "tag": tag,
-        "url": html_url,
-        "download_url": dl_url or html_url,
-        "notes": body,
+        "url": release_url,
+        "download_url": release_url,
+        "notes": notes,
     }
 
 
