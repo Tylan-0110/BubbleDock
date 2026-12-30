@@ -12,13 +12,17 @@ import shutil
 import winreg
 import logging
 import ctypes
+import threading
+import webbrowser
+import urllib.request
+import urllib.error
 from ctypes import wintypes
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 
 from PySide6.QtCore import (
     Qt, QRect, QRectF, QPointF, QPoint, QPropertyAnimation, Property,
-    QEasingCurve, QTimer, QFileInfo, QStandardPaths,
+    QEasingCurve, QTimer, QFileInfo, QStandardPaths, Signal, QObject,
 )
 from PySide6.QtGui import (
     QPainter, QPainterPath, QColor, QPen, QRadialGradient, QPolygonF,
@@ -60,9 +64,13 @@ for _k in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_PATH"):
 
 FONT_FAMILY = "Microsoft YaHei UI"
 APP_VERSION = "1.2.0"
+GITHUB_REPO = "Tylan-0110/BubbleDock"
+UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 
 _WINDOWS = []
 _MUTEX = None
+_UPDATE_CHECKER = None
 
 LOG = logging.getLogger("bubble")
 LOG.setLevel(logging.INFO)
@@ -345,6 +353,183 @@ def get_autostart(cfg):
     if legacy:
         return any(legacy)
     return default_autostart()
+
+
+def get_auto_update(cfg):
+    """是否允许启动时静默检查更新（默认开启，可在托盘菜单关闭）。"""
+    return bool(cfg.get("auto_update", True))
+
+
+def parse_version(tag):
+    """把 'v1.2.0' / '1.2.1' 解析成整数元组用于比较；非法返回 None。"""
+    m = re.match(r"^\s*v?(\d+(?:\.\d+)*)", str(tag or ""))
+    if not m:
+        return None
+    parts = [int(p) for p in m.group(1).split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def is_newer_version(remote_tag, local_ver=APP_VERSION):
+    rv = parse_version(remote_tag)
+    lv = parse_version(local_ver)
+    if rv is None or lv is None:
+        return False
+    return rv > lv
+
+
+def fetch_latest_release(timeout=8.0):
+    """向 GitHub Releases 查询最新版本（只读，不上传任何用户数据）。"""
+    req = urllib.request.Request(
+        UPDATE_API_URL,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"BubbleDock/{APP_VERSION}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    tag = str(data.get("tag_name") or "").strip()
+    html_url = str(data.get("html_url") or RELEASES_PAGE_URL).strip()
+    body = str(data.get("body") or "").strip()
+    dl_url = ""
+    for asset in data.get("assets") or []:
+        name = str(asset.get("name") or "").lower()
+        if name.endswith(".exe"):
+            dl_url = str(asset.get("browser_download_url") or "")
+            break
+    return {
+        "tag": tag,
+        "url": html_url,
+        "download_url": dl_url or html_url,
+        "notes": body,
+    }
+
+
+def save_cfg_dict(cfg):
+    try:
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, CONFIG_PATH)
+    except Exception as e:
+        LOG.error("save cfg fail: %r", e)
+
+
+class UpdateChecker(QObject):
+    """后台线程检查 GitHub Releases；结果通过 Qt 信号回到主线程弹窗或托盘提醒。"""
+    finished = Signal(bool, object, str)  # manual, release_dict_or_None, error_str
+
+    def __init__(self, app, cfg):
+        super().__init__(app)
+        self.app = app
+        self.cfg = cfg
+        self._busy = False
+        self._latest_url = RELEASES_PAGE_URL
+        self.finished.connect(self._on_result)
+
+    def check(self, manual=False):
+        if self._busy:
+            return
+        self._busy = True
+
+        def worker():
+            try:
+                info = fetch_latest_release()
+                self.finished.emit(manual, info, "")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    # 仓库尚无 Release，视为无更新
+                    self.finished.emit(manual, None, "")
+                else:
+                    self.finished.emit(manual, None, f"HTTP {e.code}")
+            except Exception as e:
+                self.finished.emit(manual, None, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_latest(self):
+        try:
+            webbrowser.open(self._latest_url or RELEASES_PAGE_URL)
+        except Exception as e:
+            LOG.error("open update url fail: %r", e)
+
+    def _on_result(self, manual, info, err):
+        self._busy = False
+        if err:
+            LOG.info("update check failed (manual=%s): %s", manual, err)
+            if manual:
+                self._show_info(
+                    "检查更新",
+                    "暂时无法连接到更新服务器（网络受限或超时）。",
+                    "你可以稍后再试，或直接打开 GitHub Releases 页面查看。",
+                    open_url=RELEASES_PAGE_URL,
+                    open_label="打开下载页",
+                )
+            return
+        if not info or not info.get("tag"):
+            if manual:
+                self._show_info("检查更新", f"当前已是最新版本（v{APP_VERSION}）。")
+            return
+        tag = info["tag"]
+        if not is_newer_version(tag):
+            LOG.info("update check: up to date (%s vs v%s)", tag, APP_VERSION)
+            if manual:
+                self._show_info("检查更新", f"当前已是最新版本（v{APP_VERSION}）。")
+            return
+
+        LOG.info("update available: %s (current v%s)", tag, APP_VERSION)
+        self._latest_url = info.get("url") or RELEASES_PAGE_URL
+        if manual:
+            notes = (info.get("notes") or "").strip()
+            if len(notes) > 400:
+                notes = notes[:400].rstrip() + "…"
+            detail = f"最新版本：{tag}（当前：v{APP_VERSION}）"
+            if notes:
+                detail += f"\n\n更新内容：\n{notes}"
+            detail += "\n\n覆盖安装即可，气泡位置与收纳图标会自动保留。"
+            self._show_info(
+                "发现新版本",
+                f"Bubble Dock 有新版本 {tag}！",
+                detail,
+                open_url=self._latest_url,
+                open_label="前往下载",
+            )
+        else:
+            tray_obj = getattr(self.app, "_tray", None)
+            if tray_obj is not None:
+                try:
+                    tray_obj.tray.showMessage(
+                        f"Bubble Dock 发现新版本 {tag}",
+                        f"当前版本 v{APP_VERSION}，点击此通知或右键托盘「检查更新」即可下载。",
+                        QSystemTrayIcon.Information,
+                        8000,
+                    )
+                except Exception as e:
+                    LOG.warning("tray notify fail: %r", e)
+
+    def _show_info(self, title, text, detail="", open_url="", open_label="前往下载"):
+        parent = _WINDOWS[0] if _WINDOWS else None
+        box = QMessageBox(parent)
+        box.setWindowTitle(title)
+        box.setText(text)
+        if detail:
+            box.setInformativeText(detail)
+        box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+        btn_open = box.addButton(open_label, QMessageBox.AcceptRole) if open_url else None
+        btn_close = box.addButton("关闭", QMessageBox.RejectRole)
+        box.setDefaultButton(btn_open or btn_close)
+        if parent is not None:
+            with parent._popup():
+                box.exec()
+        else:
+            box.exec()
+        if btn_open is not None and box.clickedButton() is btn_open:
+            try:
+                webbrowser.open(open_url)
+            except Exception as e:
+                LOG.error("open update url fail: %r", e)
 
 
 def apply_autostart(on):
@@ -919,13 +1104,7 @@ class Bubble(QWidget):
         ax, ay = self._anchor()
         self.bubble["x"] = int(round(ax - (self.W - 48)))
         self.bubble["y"] = int(round(ay - (self.H - 48)))
-        try:
-            tmp = CONFIG_PATH + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.cfg, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, CONFIG_PATH)
-        except Exception as e:
-            LOG.error("save cfg fail: %r", e)
+        save_cfg_dict(self.cfg)
 
     def _rebuild_icons(self):
         self._pix = [self._load_icon(it["path"]) for it in self.items]
@@ -1482,6 +1661,7 @@ class Bubble(QWidget):
         menu.addSeparator()
         _menu_action(menu, "窗口置顶", checked=self.topmost)
         _menu_action(menu, "开机自启", checked=self.autostart)
+        menu.addAction("检查更新")
         menu.addSeparator()
         menu.addAction("添加文件…")
         menu.addAction("新建气泡")
@@ -1513,6 +1693,9 @@ class Bubble(QWidget):
             self._set_topmost(not self.topmost)
         elif text == "开机自启":
             self._set_autostart(not self.autostart)
+        elif text == "检查更新":
+            if _UPDATE_CHECKER is not None:
+                _UPDATE_CHECKER.check(manual=True)
         elif text == "添加文件…":
             self._add_files_dialog()
         elif text == "新建气泡":
@@ -1839,31 +2022,52 @@ class Bubble(QWidget):
 class Tray:
     """系统托盘：右键 打开 / 隐藏 / 开机自启 / 退出。"""
 
-    def __init__(self, app):
+    def __init__(self, app, cfg):
         self.app = app
+        self.cfg = cfg
         icon = QIcon(resource_path("icon.ico"))
         self.tray = QSystemTrayIcon(icon, app)
-        self.tray.setToolTip("Bubble Dock")
+        self.tray.setToolTip(f"Bubble Dock v{APP_VERSION}")
         self.menu = QMenu()
         self.a_open = self.menu.addAction("打开")
         self.a_hide = self.menu.addAction("隐藏")
         self.menu.addSeparator()
         self.a_auto = self.menu.addAction("开机自启")
         self.a_auto.setCheckable(True)
+        self.a_upd_auto = self.menu.addAction("启动时检查更新")
+        self.a_upd_auto.setCheckable(True)
+        self.a_upd_now = self.menu.addAction("检查更新")
         self.menu.addSeparator()
         self.a_quit = self.menu.addAction("退出")
         self.menu.aboutToShow.connect(self._sync)
         self.a_open.triggered.connect(self.show_all)
         self.a_hide.triggered.connect(self.hide_all)
         self.a_auto.triggered.connect(self.set_autostart)
+        self.a_upd_auto.triggered.connect(self.set_auto_update)
+        self.a_upd_now.triggered.connect(self.check_updates)
         self.a_quit.triggered.connect(self.quit)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self._on_activated)
+        self.tray.messageClicked.connect(self._on_message_clicked)
         self.tray.show()
         LOG.info("tray ready")
 
     def _sync(self):
         self.a_auto.setChecked(any(w.autostart for w in _WINDOWS))
+        self.a_upd_auto.setChecked(get_auto_update(self.cfg))
+
+    def set_auto_update(self, on):
+        self.cfg["auto_update"] = bool(on)
+        save_cfg_dict(self.cfg)
+        LOG.info("auto_update -> %s", bool(on))
+
+    def check_updates(self):
+        if _UPDATE_CHECKER is not None:
+            _UPDATE_CHECKER.check(manual=True)
+
+    def _on_message_clicked(self):
+        if _UPDATE_CHECKER is not None:
+            _UPDATE_CHECKER.open_latest()
 
     def _on_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -1958,6 +2162,7 @@ def load_cfg():
     if not isinstance(cfg, dict) or not cfg.get("bubbles"):
         cfg = {
             "autostart": default_autostart(),
+            "auto_update": True,
             "bubbles": [
                 {
                     "id": "ai",
@@ -1973,6 +2178,7 @@ def load_cfg():
     else:
         # 迁移旧版每气泡 autostart 到全局字段
         cfg["autostart"] = get_autostart(cfg)
+        cfg.setdefault("auto_update", True)
         for b in cfg["bubbles"]:
             b.pop("autostart", None)
     return cfg
@@ -2012,13 +2218,20 @@ def main():
     for b in cfg["bubbles"]:
         spawn_bubble(cfg, b)
 
+    global _UPDATE_CHECKER
+    _UPDATE_CHECKER = UpdateChecker(app, cfg)
+
     if QSystemTrayIcon.isSystemTrayAvailable():
         try:
-            app._tray = Tray(app)
+            app._tray = Tray(app, cfg)
         except Exception as e:
             LOG.error("tray init fail: %r", e)
     else:
         LOG.warning("system tray unavailable")
+
+    if "--preview" not in sys.argv and get_auto_update(cfg):
+        # 启动 10 秒后后台静默检查一次新版本，不拖慢启动；失败默默跳过
+        QTimer.singleShot(10000, lambda: _UPDATE_CHECKER.check(manual=False))
 
     if "--preview" in sys.argv and _WINDOWS:
         w = _WINDOWS[0]
