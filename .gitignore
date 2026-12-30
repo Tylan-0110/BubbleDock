@@ -6,6 +6,7 @@ bubble.log.*
 items/
 _backup_*/
 _preview_*.png
+promo/
 
 # Python & virtualenvs
 .venv/
