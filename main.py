@@ -58,13 +58,100 @@ def resource_path(name):
             return p
     return os.path.join(BASE, name)
 
+_POISON_VARS = ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_PATH")
 # 清理会污染子进程的 Electron/Node 变量：若带着 ELECTRON_RUN_AS_NODE=1 启动，
 # os.startfile 打开的 Electron 应用会以 Node 模式立即退出（表现为"点了没反应"）
-for _k in ("ELECTRON_RUN_AS_NODE", "NODE_OPTIONS", "NODE_PATH"):
+for _k in _POISON_VARS:
     os.environ.pop(_k, None)
 
+
+def _read_reg_env(root, subkey):
+    """读取注册表环境变量键，返回 {小写键名: (原始键名, 值, 类型)}。"""
+    out = {}
+    try:
+        with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as k:
+            i = 0
+            while True:
+                try:
+                    name, val, rtype = winreg.EnumValue(k, i)
+                    i += 1
+                except OSError:
+                    break
+                if isinstance(val, str) and rtype in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                    out[name.lower()] = (name, val, rtype)
+    except OSError:
+        pass
+    return out
+
+
+def _merge_path(sys_val, user_val):
+    """按 Windows 规则合并系统与用户 PATH（去空项、保留顺序、不区分大小写去重）。"""
+    seen = set()
+    parts = []
+    for raw in (sys_val, user_val):
+        if not raw:
+            continue
+        for item in raw.split(";"):
+            s = item.strip()
+            if not s:
+                continue
+            key = os.path.normcase(os.path.normpath(s))
+            if key not in seen:
+                seen.add(key)
+                parts.append(s)
+    return ";".join(parts)
+
+
+def refresh_process_env():
+    """启动外部程序前从注册表同步最新环境变量，避免 Bubble Dock 长驻导致子进程继承旧环境。"""
+    try:
+        sys_env = _read_reg_env(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        )
+        user_env = _read_reg_env(winreg.HKEY_CURRENT_USER, r"Environment")
+        poison_low = {p.lower() for p in _POISON_VARS}
+        set_env = ctypes.windll.kernel32.SetEnvironmentVariableW
+
+        # 1) 先同步非 PATH 的系统变量，再同步用户变量（用户变量覆盖同名系统变量）
+        merged = {}
+        for source in (sys_env, user_env):
+            for lk, (name, val, rtype) in source.items():
+                if lk == "path" or lk in poison_low:
+                    continue
+                merged[lk] = (name, val, rtype)
+
+        # 第一遍先写入，第二遍展开 REG_EXPAND_SZ，避免引用顺序问题
+        for lk, (name, val, rtype) in merged.items():
+            if rtype == winreg.REG_SZ:
+                os.environ[name] = val
+                set_env(name, val)
+        for lk, (name, val, rtype) in merged.items():
+            if rtype == winreg.REG_EXPAND_SZ:
+                expanded = os.path.expandvars(val)
+                os.environ[name] = expanded
+                set_env(name, expanded)
+
+        # 2) 合并 PATH（系统在前，用户在后）
+        sp = sys_env.get("path")
+        up = user_env.get("path")
+        sp_val = os.path.expandvars(sp[1]) if sp else ""
+        up_val = os.path.expandvars(up[1]) if up else ""
+        merged_path = _merge_path(sp_val, up_val)
+        if merged_path:
+            os.environ["PATH"] = merged_path
+            set_env("PATH", merged_path)
+
+        # 3) 再次确保会污染 Electron 应用的变量保持清空
+        for pk in _POISON_VARS:
+            os.environ.pop(pk, None)
+            set_env(pk, None)
+    except Exception as e:
+        LOG.warning("refresh env fail: %r", e)
+
+
 FONT_FAMILY = "Microsoft YaHei UI"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 GITHUB_REPO = "Tylan-0110/BubbleDock"
 UPDATE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPDATE_LATEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1518,6 +1605,7 @@ class Bubble(QWidget):
         path = self.items[idx].get("path", "")
         if path and os.path.exists(path):
             try:
+                refresh_process_env()
                 os.startfile(path)
                 LOG.info("launch %s", os.path.basename(path))
             except Exception as e:
